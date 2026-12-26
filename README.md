@@ -2,6 +2,8 @@
 
 캡처보드에 연결한 게임기의 소리와 화면을 PC에서 초저지연으로 재생하는 Windows 프로그램입니다. Rust로 만든 네이티브 앱입니다.
 
+<img src="docs/ko.png" width="402" alt="ThunderCap 설정 창">
+
 ## 만든 이유
 
 PC 옆에서 게임기를 하려니 캡처보드에 사운드 분배기까지 따로 사야 하는 게 너무 짜증났습니다. 캡처보드 프로그램은 느리고 무거웠습니다. 그래서 직접 만들었습니다.
@@ -86,6 +88,8 @@ target\release\thundercap.exe
 ## English
 
 An ultra-low-latency capture card player for Windows, written in native Rust.
+
+<img src="docs/en.png" width="402" alt="ThunderCap settings window">
 
 I just wanted to play my consoles next to my PC, and having to buy a capture card and then a sound splitter on top of it was driving me crazy. So I made this. It works well with my Nintendo and PlayStation.
 

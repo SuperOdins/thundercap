@@ -1,6 +1,6 @@
 //! 창 버전. 창을 닫으면 트레이에서 계속 재생한다.
 #![windows_subsystem = "windows"]
-use thundercap::{engine::{self, Settings}, lang::{self, tr}, video::{self, Mode}};
+use thundercap::{engine::{self, Settings}, lang::{self, tr}, record, video::{self, Mode}};
 use eframe::egui::{self, Color32, FontFamily, FontId, RichText, Sense, vec2};
 use std::{path::PathBuf, sync::atomic::{AtomicBool, Ordering::Relaxed}, time::Duration};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent, menu::{Menu, MenuEvent, MenuItem}};
@@ -183,6 +183,34 @@ impl App {
         let text = if !s.error.is_empty() { s.error } else if !open { tr(["창이 따로 열립니다. 더블클릭이나 F11로 전체 화면", "Opens in its own window. Double-click or F11 for full screen", "別ウィンドウで開きます。ダブルクリックかF11で全画面", "在单独窗口中打开。双击或按 F11 全屏"]).into() } else if !s.live { tr(["연결하는 중", "Connecting", "接続中", "正在连接"]).into() }
             else { format!("{:.0}fps · {} {:.0}ms · {} {}", s.fps, tr(["지연", "latency", "遅延", "延迟"]), s.latency_ms, tr(["빠진 프레임", "dropped frames", "欠落フレーム", "丢帧"]), s.lost + s.skipped) };
         ui.label(RichText::new(text).size(12.5).color(MUTED));
+        self.record(ui, mode, hdr);
+    }
+
+    fn record(&mut self, ui: &mut egui::Ui, mode: Mode, hdr: bool) {
+        let (on, s) = (record::wanted(), record::status());
+        ui.horizontal(|ui| {
+            let text = if on { tr(["■ 녹화 중지", "■ Stop recording", "■ 録画停止", "■ 停止录制"]) } else { tr(["● 녹화", "● Record", "● 録画", "● 录制"]) };
+            // 영상 창이 닫히는 중에 누르면 녹화 요청도 같이 지워진다
+            if ui.add_enabled_ui(!video::is_closing(), |ui| ui.add_sized(vec2(130.0, 30.0), egui::Button::new(RichText::new(text).color(RED)))).inner.clicked() {
+                record::set(!on);
+                if !on { video::open(mode, hdr); } // 영상을 받아야 녹화할 수 있다
+            }
+            if let Some(t) = s.since {
+                let n = t.elapsed().as_secs();
+                ui.label(format!("{}:{:02}:{:02} · {}MB", n / 3600, n / 60 % 60, n % 60, s.bytes / 1_000_000));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(tr(["녹화 폴더", "Recordings", "録画フォルダー", "录制文件夹"])).clicked() {
+                    _ = std::fs::create_dir_all(record::dir());
+                    _ = std::process::Command::new("explorer").arg(record::dir()).spawn();
+                }
+            });
+        });
+        let text = if !s.error.is_empty() { s.error } else if s.since.is_some() && s.dropped > 0 { format!("{} {}", tr(["녹화에서 빠진 프레임", "Frames missing from the recording", "録画で欠落したフレーム", "录制丢帧"]), s.dropped) }
+            else if s.since.is_none() && on { tr(["영상을 기다리는 중입니다. 아직 녹화되지 않습니다", "Waiting for video. Not recording yet", "映像を待っています。まだ録画していません", "正在等待画面，尚未录制"]).into() }
+            else if s.since.is_none() && !s.saved.is_empty() { format!("{}: {}", tr(["저장했습니다", "Saved", "保存しました", "已保存"]), s.saved) }
+            else { tr(["보이는 영상과 원래 음량의 소리를 저장합니다", "Saves the video as shown, with sound at its original volume", "表示中の映像と元の音量の音声を保存します", "保存显示的画面和原始音量的声音"]).into() };
+        ui.label(RichText::new(text).size(12.5).color(MUTED));
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
@@ -292,7 +320,7 @@ fn main() -> eframe::Result {
     video::set_device(&app.prefs.device); // 목록을 처음 펼칠 때 바로 보이도록 미리 읽는다
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([400.0, 680.0]).with_min_inner_size([360.0, 400.0])
+        viewport: egui::ViewportBuilder::default().with_inner_size([400.0, 750.0]).with_min_inner_size([360.0, 400.0])
             .with_icon(egui::IconData { rgba: icon(64), width: 64, height: 64 }),
         ..Default::default()
     };
@@ -303,6 +331,7 @@ fn main() -> eframe::Result {
         Ok(Box::new(app))
     }));
     video::close();
+    record::wait();
     engine::stop();
     r
 }

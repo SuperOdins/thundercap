@@ -16,6 +16,7 @@ PC 옆에서 게임기를 하려니 캡처보드에 사운드 분배기까지 �
 - **초저지연 모드:** 출력 장치를 혼자 써서 지연을 더 줄입니다. 켜면 다른 프로그램 소리는 나오지 않습니다.
 - **영상:** 별도 창으로 보여 줍니다. 더블클릭이나 F11로 전체 화면이 됩니다.
 - **게임기 HDR:** HDR 영상을 일반 모니터에 맞게 변환하고, 밝기를 조절할 수 있습니다. 게임기에서 HDR을 껐다면 앱에서도 "게임기 HDR"을 꺼 주세요.
+- **녹화:** 버튼 하나로 MP4(H.264)로 저장합니다. 그래픽 카드로 압축해서 재생 지연이 늘지 않습니다. 영상은 화면에 보이는 색과 밝기로, 소리는 앱 음량과 관계없이 원래 크기로 저장합니다. 녹화 중에 프로그램이 갑자기 꺼져도 그 전까지의 영상은 남습니다. 파일은 동영상 폴더의 `ThunderCap`에 저장합니다.
 - **장치 선택:** 소리 입력, 소리 출력, 영상 장치를 앱에서 고릅니다.
 - **언어:** 한국어, 영어, 일본어, 중국어를 지원합니다. 처음에는 Windows 언어를 따릅니다.
 - **트레이:** 창을 닫아도 계속 재생됩니다. 종료는 트레이 아이콘을 오른쪽 클릭하면 됩니다.
@@ -43,6 +44,10 @@ Ryzen 7 9700X에서 잰 값입니다. CPU는 논리 코어 1개를 100%로 봤�
 | 소리만, 창 표시 | 약 5~7% | 약 90~100MB |
 | 소리와 영상 1440p 60fps | 약 25% | 약 205MB |
 | 소리와 영상 1440p 60fps HDR | 약 20~28% | 약 150MB |
+
+녹화하면 CPU가 약 6%포인트(코어 1개 기준), 메모리가 약 50MB 늘었습니다. 신호가 없는 화면을 1440p 60fps HDR로 녹화하며 잰 값입니다. 실제 게임을 1080p 60fps HDR로 녹화했을 때는 약 3%포인트, 약 57MB였습니다.
+
+녹화 파일은 1시간에 약 8.5GB(1080p 60fps), 15GB(1440p 60fps)로 설정했습니다. 움직임이 적은 화면은 더 작습니다.
 
 실행 파일은 약 6MB입니다.
 
@@ -75,7 +80,7 @@ target\release\thundercap.exe
 
 ## 로그
 
-문제를 찾기 위해 장치 이름, 설정, 연결 상태, 오류, 지연, 끊김 횟수, CPU 사용률을 `%LOCALAPPDATA%\ThunderCap\log`에 14일 동안 저장합니다. 소리와 영상은 저장하지 않고, 외부로 보내지도 않습니다.
+문제를 찾기 위해 장치 이름, 설정, 연결 상태, 오류, 지연, 끊김 횟수, CPU 사용률, 녹화 파일 이름을 `%LOCALAPPDATA%\ThunderCap\log`에 14일 동안 저장합니다. 로그에는 소리와 영상이 들어가지 않으며, 외부로 보내지도 않습니다.
 
 ## 기능 요청
 
@@ -96,6 +101,7 @@ I just wanted to play my consoles next to my PC, and having to buy a capture car
 - Plays capture card audio through your speakers or headphones, mixed with PC sound: about 37 ms, or 17 ms in ultra-low latency mode
 - Shows video in its own window: about 9 ms at 1440p 60fps, 17 ms with HDR
 - Converts console HDR for a normal monitor, with a brightness slider
+- One-click MP4 recording, encoded on the GPU with no added playback latency
 - Korean, English, Japanese and Chinese interface
 
 These latencies are calculated by the app and do not include the capture card, speakers or monitor. Tested on Windows 11 with the AVerMedia Live Gamer Ultra 2.1 only. You can select other devices, but video needs NV12 or P010 output.

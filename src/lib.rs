@@ -2,6 +2,7 @@ mod bridge;
 pub mod engine;
 pub mod lang;
 pub mod log;
+pub mod record;
 pub mod video;
 
 /// 이름이 똑같은 장치를 먼저, 없으면 일부가 맞는 첫 장치를 고른다.

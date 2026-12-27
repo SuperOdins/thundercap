@@ -1,6 +1,6 @@
 //! 캡처보드 영상 창. 압축하지 않은 NV12(HDR은 P010) 프레임을 받아 GPU로 바로 그린다.
 //! 창 스레드(메시지, 로그)와 그리기 스레드(수신, 업로드, 표시)로 나뉘고 소리와는 독립적이다.
-use crate::{lang::tr, log};
+use crate::{lang::tr, log, record::{self, Recorder}};
 use std::{fmt, ffi::c_void, sync::{Mutex, atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed}, mpsc}, thread, time::{Duration, Instant}};
 use windows::{
     Win32::{
@@ -64,6 +64,7 @@ impl Mode {
 pub struct Stats { pub live: bool, pub fps: f64, pub latency_ms: f64, pub lost: u64, pub skipped: u64, pub error: String }
 
 pub fn is_open() -> bool { OPEN.load(Relaxed) }
+pub fn is_closing() -> bool { is_open() && STOP.load(Relaxed) }
 
 pub fn stats() -> Stats {
     let (fps, latency_ms) = *RECENT.lock().unwrap();
@@ -100,6 +101,7 @@ pub fn open(mode: Mode, hdr: bool) {
     RESTART.store(false, Relaxed);
     thread::spawn(|| {
         if let Err(e) = window_thread() { log::line("영상오류", &e.to_string()); *ERROR.lock().unwrap() = e.to_string(); }
+        record::set(false);
         WINDOW.store(0, Relaxed);
         LIVE.store(false, Relaxed);
         OPEN.store(false, Relaxed);
@@ -224,7 +226,7 @@ fn tick() {
 
 // ---------------------------------------------------------------- 수신
 
-fn qpc_100ns() -> i64 {
+pub(crate) fn qpc_100ns() -> i64 {
     let (mut t, mut f) = (0, 0);
     unsafe { _ = QueryPerformanceCounter(&mut t); _ = QueryPerformanceFrequency(&mut f); }
     (t as i128 * 10_000_000 / f.max(1) as i128) as i64
@@ -297,7 +299,7 @@ fn types(r: &IMFSourceReader) -> Vec<((Mode, bool), IMFMediaType)> {
     }
 }
 
-fn with_mf<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn with_mf<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     unsafe {
         _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
@@ -417,6 +419,7 @@ fn session(h: HWND, slot: &mut Option<Gpu>) -> Result<()> {
 
         let period = 1e7 / mode.0.fps as f64;
         let (mut last, mut prev, mut shown) = (Instant::now(), 0i64, 0u64);
+        let mut rec: Option<Recorder> = None;
         while !STOP.load(Relaxed) && !RESTART.swap(false, Relaxed) {
             // 프레임 없이 신호만 계속 오는 경우도 있으므로 매번 확인한다.
             if last.elapsed().as_secs() >= 5 { return Err(Error::new(E_FAIL, tr(["캡처보드에서 영상이 들어오지 않습니다", "No video is coming from the device", "デバイスから映像が届きません", "设备没有传来画面"]))); }
@@ -432,13 +435,28 @@ fn session(h: HWND, slot: &mut Option<Gpu>) -> Result<()> {
             }
             let Some(f) = frame else { continue };
             last = Instant::now();
-            gpu.draw(&f.sample, mode)?;
+            if record::wanted() != rec.is_some() {
+                rec = None;
+                if record::wanted() { match Recorder::new(&gpu.dev, mode.0, record::dir) { Ok(r) => rec = Some(r), Err(e) => record::fail(&e) } }
+            }
+            let visible = SIZE.load(Relaxed);
+            let visible = visible >> 32 != 0 && visible as u32 != 0; // 최소화하면 0
+            if visible || rec.is_some() { gpu.load(&f.sample, mode)?; }
+            if visible { gpu.show(mode.0)?; }
             shown += 1;
             FRAMES.fetch_add(1, Relaxed);
-            if let Ok(t) = f.sample.GetUINT64(&MFSampleExtension_DeviceTimestamp) {
+            let stamp = f.sample.GetUINT64(&MFSampleExtension_DeviceTimestamp);
+            let time = stamp.as_ref().map_or_else(|_| qpc_100ns(), |t| *t as i64);
+            if let Ok(t) = stamp {
                 let us = ((qpc_100ns() - t as i64) / 10).max(0) as u64;
                 LAT_SUM_US.fetch_add(us, Relaxed);
                 LAT_MAX_US.fetch_max(us, Relaxed);
+            }
+            // 화면에 먼저 보낸 다음 녹화한다. 녹화에 실패해도 재생은 계속한다.
+            if let Some(Err(e)) = rec.as_ref().map(|r| gpu.record(r, mode.0, time)) {
+                gpu.dev.GetDeviceRemovedReason()?; // 그래픽 장치가 초기화됐으면 다시 연결한다
+                record::fail(&e);
+                rec = None;
             }
             if shown == 1 {
                 log::line("영상", &format!("연결 {}", name(mode)));
@@ -467,9 +485,9 @@ O vs(uint i : SV_VertexID) { O o; o.t = float2((i << 1) & 2, i & 2); o.p = float
 Texture2D Y : register(t0); Texture2D C : register(t1); SamplerState S : register(s0);
 cbuffer K : register(b0) { float scale; float hdr; float gain; float pad; }
 static const float3x3 TO709 = { 1.6605, -0.5876, -0.0728, -0.1246, 1.1329, -0.0083, -0.0182, -0.1006, 1.1187 };
-float4 ps(O i) : SV_Target { // 제한 범위 YCbCr
-    float y = (Y.Sample(S, i.t).r * scale - 16) / 219;
-    float2 c = (C.Sample(S, i.t).rg * scale - 128) / 224;
+float3 pixel(float2 t) { // 제한 범위 YCbCr
+    float y = (Y.Sample(S, t).r * scale - 16) / 219;
+    float2 c = (C.Sample(S, t).rg * scale - 128) / 224;
     float3 v;
     if (hdr > 0) { // BT.2020, PQ. 1000nit를 1로 둔 선형 값으로 바꾼다
         float3 p = pow(saturate(float3(y + 1.4746 * c.y, y - 0.16455 * c.x - 0.57135 * c.y, y + 1.8814 * c.x)), 1 / 78.84375);
@@ -479,13 +497,18 @@ float4 ps(O i) : SV_Target { // 제한 범위 YCbCr
         v = v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
     }
     v = gain * v / (1 + (gain - 1) * v); // 어두운 곳은 gain배, 가장 밝은 곳은 그대로
-    return float4(v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1 / 2.4) - 0.055, 1);
-}";
+    return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1 / 2.4) - 0.055;
+}
+float4 ps(O i) : SV_Target { return float4(pixel(i.t), 1); }
+// 녹화용 NV12(BT.709)의 밝기와 색상
+static const float3 LUMA = { 0.2126, 0.7152, 0.0722 };
+float4 py(O i) : SV_Target { return (dot(pixel(i.t), LUMA) * 219 + 16) / 255; }
+float4 pc(O i) : SV_Target { float3 v = pixel(i.t); float y = dot(v, LUMA); return float4(((v.b - y) / 1.8556 * 224 + 128) / 255, ((v.r - y) / 1.5748 * 224 + 128) / 255, 0, 1); }";
 /// HDR 영상을 일반 화면에 맞추는 기본 배율. 200nit 안팎의 글자가 흰색에 가깝게 보인다.
 const HDR_GAIN: f32 = 12.0;
 
 struct Texture { tex: ID3D11Texture2D, planes: [Option<ID3D11ShaderResourceView>; 2], mode: (u32, u32, bool) }
-struct Gpu { dev: ID3D11Device, ctx: ID3D11DeviceContext, params: ID3D11Buffer, swap: IDXGISwapChain1, rtv: Option<ID3D11RenderTargetView>, size: u64, tex: Option<Texture> }
+struct Gpu { dev: ID3D11Device, ctx: ID3D11DeviceContext, shaders: [Option<ID3D11PixelShader>; 3], params: ID3D11Buffer, swap: IDXGISwapChain1, rtv: Option<ID3D11RenderTargetView>, size: u64, tex: Option<Texture> }
 
 impl Drop for Gpu {
     // 같은 창에 표시 버퍼를 다시 만들 수 있도록 바로 정리한다.
@@ -505,7 +528,9 @@ impl Gpu {
     fn new(h: HWND) -> Result<Self> {
         unsafe {
             let (mut dev, mut ctx) = (None, None);
-            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
+            // 녹화에는 VIDEO_SUPPORT가 필요하다. 지원하지 않는 그래픽 카드에서도 재생은 되게 한다.
+            let mut create = |flags| D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx));
+            create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT).or_else(|_| create(D3D11_CREATE_DEVICE_BGRA_SUPPORT))?;
             let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
             let dxgi: IDXGIDevice1 = dev.cast()?;
             dxgi.SetMaximumFrameLatency(1)?;
@@ -517,20 +542,18 @@ impl Gpu {
             let swap = factory.CreateSwapChainForHwnd(&dev, h, &desc, None, None)?;
             factory.MakeWindowAssociation(h, DXGI_MWA_NO_ALT_ENTER)?;
 
-            let (vb, pb) = (compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?);
-            let (mut vs, mut ps, mut sampler) = (None, None, None);
-            dev.CreateVertexShader(&vb, None, Some(&mut vs))?;
-            dev.CreatePixelShader(&pb, None, Some(&mut ps))?;
+            let (mut vs, mut shaders, mut sampler) = (None, [None, None, None], None);
+            dev.CreateVertexShader(&compile(s!("vs"), s!("vs_4_0"))?, None, Some(&mut vs))?;
+            for (p, name) in shaders.iter_mut().zip([s!("ps"), s!("py"), s!("pc")]) { dev.CreatePixelShader(&compile(name, s!("ps_4_0"))?, None, Some(p))?; }
             dev.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
                 AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut sampler))?;
             let mut params = None;
             dev.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth: 16, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, None, Some(&mut params))?;
             ctx.PSSetConstantBuffers(0, Some(&[params.clone()]));
             ctx.VSSetShader(vs.as_ref(), None);
-            ctx.PSSetShader(ps.as_ref(), None);
             ctx.PSSetSamplers(0, Some(&[sampler]));
             ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            Ok(Self { dev, ctx, params: params.unwrap(), swap, rtv: None, size: 0, tex: None })
+            Ok(Self { dev, ctx, shaders, params: params.unwrap(), swap, rtv: None, size: 0, tex: None })
         }
     }
 
@@ -582,11 +605,48 @@ impl Gpu {
         }
     }
 
-    fn draw(&mut self, sample: &IMFSample, (m, hdr): (Mode, bool)) -> Result<()> {
+    /// 프레임을 GPU로 보낸다.
+    fn load(&mut self, sample: &IMFSample, (m, hdr): (Mode, bool)) -> Result<()> {
+        self.texture(m.w, m.h, hdr)?;
+        self.upload(sample, m.w as usize * if hdr { 2 } else { 1 }, m.h as usize)?;
+        let bright = f32::from_bits(BRIGHT.load(Relaxed));
+        // P010은 16비트의 위쪽 10비트를 쓴다. 두 형식 모두 8비트 눈금(0~255)으로 맞춘다.
+        let k: [f32; 4] = if hdr { [65535.0 / 256.0, 1.0, bright * HDR_GAIN, 0.0] } else { [255.0, 0.0, bright, 0.0] };
+        unsafe { self.ctx.UpdateSubresource(&self.params, 0, None, k.as_ptr() as _, 0, 0); }
+        Ok(())
+    }
+
+    /// 불러온 프레임을 rtv의 (x, y, w, h) 자리에 그린다.
+    fn paint(&self, rtv: &ID3D11RenderTargetView, shader: usize, [x, y, w, h]: [f32; 4]) {
+        unsafe {
+            self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: w, Height: h, MinDepth: 0.0, MaxDepth: 1.0 }]));
+            self.ctx.PSSetShader(self.shaders[shader].as_ref(), None);
+            self.ctx.PSSetShaderResources(0, Some(&self.tex.as_ref().unwrap().planes));
+            self.ctx.Draw(3, 0);
+        }
+    }
+
+    /// 화면과 같은 색으로 원래 해상도의 NV12를 만들어 녹화 스레드에 보낸다.
+    fn record(&self, r: &Recorder, m: Mode, time: i64) -> Result<()> {
+        let Some((sample, tex, slice)) = r.frame()? else { return Ok(()) };
+        for (shader, format, k) in [(1, DXGI_FORMAT_R8_UNORM, 1), (2, DXGI_FORMAT_R8G8_UNORM, 2)] {
+            let d = D3D11_RENDER_TARGET_VIEW_DESC { Format: format, ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2DArray: D3D11_TEX2D_ARRAY_RTV { MipSlice: 0, FirstArraySlice: slice, ArraySize: 1 } } };
+            let mut rtv = None;
+            unsafe { self.dev.CreateRenderTargetView(&tex, Some(&d), Some(&mut rtv))?; }
+            self.paint(rtv.as_ref().unwrap(), shader, [0.0, 0.0, (m.w / k) as f32, (m.h / k) as f32]);
+        }
+        unsafe { self.ctx.OMSetRenderTargets(None, None); }
+        r.send(sample, time);
+        Ok(())
+    }
+
+    fn show(&mut self, m: Mode) -> Result<()> {
         unsafe {
             let size = SIZE.load(Relaxed);
             let (ww, wh) = ((size >> 32) as u32, size as u32);
-            if ww == 0 || wh == 0 { return Ok(()); } // 최소화
+            if ww == 0 || wh == 0 { return Ok(()); } // 방금 최소화됐다
             if size != self.size || self.rtv.is_none() {
                 self.ctx.OMSetRenderTargets(None, None);
                 self.rtv = None;
@@ -595,21 +655,11 @@ impl Gpu {
                 self.dev.CreateRenderTargetView(&back, None, Some(&mut self.rtv))?;
                 self.size = size;
             }
-            self.texture(m.w, m.h, hdr)?;
-            self.upload(sample, m.w as usize * if hdr { 2 } else { 1 }, m.h as usize)?;
-            let bright = f32::from_bits(BRIGHT.load(Relaxed));
-            // P010은 16비트의 위쪽 10비트를 쓴다. 두 형식 모두 8비트 눈금(0~255)으로 맞춘다.
-            let k: [f32; 4] = if hdr { [65535.0 / 256.0, 1.0, bright * HDR_GAIN, 0.0] } else { [255.0, 0.0, bright, 0.0] };
-            self.ctx.UpdateSubresource(&self.params, 0, None, k.as_ptr() as _, 0, 0);
-
             let k = (ww as f32 / m.w as f32).min(wh as f32 / m.h as f32);
             let (vw, vh) = (m.w as f32 * k, m.h as f32 * k);
             let rtv = self.rtv.as_ref().unwrap();
-            self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             self.ctx.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0]);
-            self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: (ww as f32 - vw) / 2.0, TopLeftY: (wh as f32 - vh) / 2.0, Width: vw, Height: vh, MinDepth: 0.0, MaxDepth: 1.0 }]));
-            self.ctx.PSSetShaderResources(0, Some(&self.tex.as_ref().unwrap().planes));
-            self.ctx.Draw(3, 0);
+            self.paint(rtv, 0, [(ww as f32 - vw) / 2.0, (wh as f32 - vh) / 2.0, vw, vh]);
             // 0: 모니터 주기를 기다리지 않고 넘긴다. 화면 찢어짐은 Windows가 막는다.
             self.swap.Present(0, DXGI_PRESENT(0)).ok()
         }
@@ -653,6 +703,53 @@ mod tests {
     #[test]
     fn shader_compiles() {
         compile(s!("vs"), s!("vs_4_0")).unwrap();
-        compile(s!("ps"), s!("ps_4_0")).unwrap();
+        for p in [s!("ps"), s!("py"), s!("pc")] { compile(p, s!("ps_4_0")).unwrap(); }
+    }
+
+    /// 실제 그래픽 카드로 20초를 녹화한다: cargo test --release -- --ignored records
+    /// 캡처보드처럼 프레임 간격을 고르지 않게 하고 가끔 빠뜨린다.
+    /// 1초마다 흰 화면(0.1초)과 1kHz 소리를 같은 시각에 넣는다. 저장 위치는 THUNDERCAP_TEST 환경 변수
+    #[test]
+    #[ignore]
+    fn records_flash_and_beep() {
+        with_mf(|| unsafe {
+            let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_OVERLAPPEDWINDOW, 0, 0, 640, 360, None, None, None, None)?;
+            let (mut gpu, m) = (Gpu::new(h)?, Mode::parse(&std::env::var("THUNDERCAP_MODE").unwrap_or("1920x1080 60fps".into())).unwrap());
+            let rec = Recorder::new(&gpu.dev, m, || std::env::var_os("THUNDERCAP_TEST").expect("THUNDERCAP_TEST").into())?;
+            thread::sleep(Duration::from_secs(1));
+            let t0 = qpc_100ns();
+            let sound = thread::spawn(move || for i in 0..4000i64 {
+                let at = t0 + i * 50_000;
+                while qpc_100ns() < at + 50_000 { thread::sleep(Duration::from_millis(1)); }
+                let p: Vec<[f32; 2]> = (0..240).map(|k| i * 240 + k).map(|n| if n % 48000 < 4800 { [(n as f32 * std::f32::consts::TAU / 48.0).sin() * 0.5; 2] } else { [0.0; 2] }).collect();
+                record::audio(&p, 48000, at);
+            });
+            let step = 10_320_000 / m.fps as i64 - 179; // 58fps 신호를 60fps로 받을 때와 같은 비율
+            for i in (0..20 * m.fps as i64 - 40).filter(|i| i % 50 != 49) {
+                let since = i * step + i % 3 * 5_000;
+                let at = t0 + since;
+                while qpc_100ns() < at { thread::sleep(Duration::from_millis(1)); }
+                let b = MFCreate2DMediaBuffer(m.w, m.h, u32::from_le_bytes(*b"NV12"), false)?;
+                let (mut p, mut pitch) = (std::ptr::null_mut(), 0);
+                b.cast::<IMF2DBuffer>()?.Lock2D(&mut p, &mut pitch)?;
+                // 왼쪽 절반은 BT.709 빨강, 오른쪽은 깜박임
+                let (w, h, v) = (m.w as usize, m.h as usize, if since % 10_000_000 < 1_000_000 { 235u8 } else { 16 });
+                for y in 0..h + h / 2 {
+                    let row = std::slice::from_raw_parts_mut(p.add(y * pitch as usize), w);
+                    if y < h { row[..w / 2].fill(63); row[w / 2..].fill(v); }
+                    else { for (x, c) in row.iter_mut().enumerate() { *c = if x >= w / 2 { 128 } else if x % 2 == 0 { 102 } else { 240 }; } }
+                }
+                b.cast::<IMF2DBuffer>()?.Unlock2D()?;
+                let s = MFCreateSample()?;
+                s.AddBuffer(&b)?;
+                gpu.load(&s, (m, false))?;
+                gpu.record(&rec, m, at)?;
+            }
+            sound.join().unwrap();
+            drop(rec);
+            record::wait();
+            assert_eq!(record::status().error, "");
+            Ok(())
+        }).unwrap();
     }
 }

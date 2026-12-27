@@ -1,5 +1,5 @@
 //! 소리 엔진. 캡처보드 입력을 최소 지연으로 스피커에 내보낸다. 화면(콘솔, UI)은 상태만 읽는다.
-use crate::{bridge::Bridge, lang::tr, log};
+use crate::{bridge::Bridge, lang::tr, log, record};
 use std::{sync::{Mutex, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed}}, time::Duration};
 use windows::{
     core::*,
@@ -276,6 +276,7 @@ fn session(o: &Settings) -> Result<()> {
         rc.ReleaseBuffer(first, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
         let mut written = first as u64;
         let (mut heard, mut cap_end) = (now(qf), 0.0f64);
+        let mut packet = Vec::new();
         let mut gain = 0f32; // 0에서 시작해 갑자기 큰 소리가 나지 않게 한다
         cap.client.Start()?;
         ren.client.Start()?;
@@ -300,10 +301,12 @@ fn session(o: &Settings) -> Result<()> {
                 if n == 0 { break; }
                 let silent = fl & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
                 let mut peak = 0f32;
+                packet.clear();
                 for i in 0..n as usize {
                     let s = if silent { [0.0; 2] } else { cap.read(p, i) };
                     peak = peak.max(s[0].abs()).max(s[1].abs());
                     br.push(s);
+                    packet.push(s);
                 }
                 cc.ReleaseBuffer(n)?;
                 PEAK.fetch_max((peak * 1e6) as u64, Relaxed);
@@ -317,6 +320,7 @@ fn session(o: &Settings) -> Result<()> {
                 heard = t;
                 // usbaudio 독점 입력의 시각은 첫 샘플이 아니라 읽은 시각이었다(실측 차이 0.01ms).
                 cap_end = qpc as f64 / 1e7 + if cap.exclusive { 0.0 } else { n as f64 / cap.rate as f64 };
+                record::audio(&packet, cap.rate, ((cap_end - n as f64 / cap.rate as f64) * 1e7) as i64);
             }
             let t = now(qf);
             if w != WAIT_OBJECT_0 && t - last_ren > 3.0 { return Err(Error::new(E_FAIL, tr(["출력 장치가 응답하지 않습니다", "The output device is not responding", "出力デバイスが応答しません", "输出设备没有响应"]))); }
